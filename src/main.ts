@@ -72,8 +72,21 @@ function main(): void {
     console.log(`[hux-accounts] listening on http://${host}:${port} (issuer=${issuer}, kid=${signingKey.kid}, db=${dbPath})`);
   });
 
+  // Periodically retry failed account-deletion notifications queued in deletion_outbox
+  const outboxIntervalMs = Number(process.env.HUX_ACCOUNTS_OUTBOX_INTERVAL_MS ?? 60_000) || 60_000;
+  let flushTimer: ReturnType<typeof setInterval> | null = null;
+  if (huxStoreUrl && huxStoreInternalToken) {
+    flushTimer = setInterval(() => {
+      void engine.flushPendingDeletions().catch((err) => {
+        console.warn('[hux-accounts] outbox flush error:', err instanceof Error ? err.message : String(err));
+      });
+    }, outboxIntervalMs);
+    flushTimer.unref();
+  }
+
   const shutdown = (signal: string) => {
     console.log(`[hux-accounts] received ${signal}, shutting down...`);
+    if (flushTimer) clearInterval(flushTimer);
     server.close(() => {
       store.close();
       process.exit(0);
