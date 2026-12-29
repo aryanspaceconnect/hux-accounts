@@ -8,7 +8,9 @@ import {
 } from './crypto.ts';
 import {
   generatePrefixedId,
+  isValidAgentId,
   isValidEmail,
+  isValidUserId,
   isValidUsername,
   normalizeEmail,
 } from './ids.ts';
@@ -240,6 +242,103 @@ export class HuxAccountsEngine {
         token: signed.token,
         audience,
         agentId: agent.agentId,
+        expiresAtSec: expSec,
+        headers: {
+          'X-Hux-Identity': signed.token,
+          'X-Hux-Identity-Alg': signed.alg,
+          'X-Hux-Identity-Kid': signed.kid,
+        },
+      },
+    };
+  }
+
+  /**
+   * Trusted server-to-server exchange used by harnesses backed by an external
+   * primary login provider (e.g. Supabase Auth today, any OIDC provider later).
+   * Persists the mirrored user record (including email & provider link) and mints
+   * a short-lived ML-DSA-87 assertion for `hux-store` with zero double login.
+   */
+  public exchangeFederatedAssertion(input: {
+    userId: string;
+    agentId: string;
+    username: string;
+    email?: string | null;
+    displayName?: string | null;
+    authProvider?: string | null;
+    authSubject?: string | null;
+    agentLabel?: string | null;
+    audience?: string;
+    scope?: string[];
+  }): { ok: true; user: UserRecord; agent: AgentRecord; assertion: IssuedAssertion } | EngineError {
+    const userId = typeof input.userId === 'string' ? input.userId.trim() : '';
+    const agentId = typeof input.agentId === 'string' ? input.agentId.trim() : '';
+    const username = typeof input.username === 'string' ? input.username.trim().toLowerCase() : '';
+
+    if (!isValidUserId(userId)) {
+      return { ok: false, status: 400, code: 'INVALID_USER_ID', reason: 'A valid usr_-prefixed userId is required.' };
+    }
+    if (!isValidAgentId(agentId)) {
+      return { ok: false, status: 400, code: 'INVALID_AGENT_ID', reason: 'A valid agt_-prefixed agentId is required.' };
+    }
+    if (!isValidUsername(username)) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_USERNAME',
+        reason: 'Username must be 3-24 lowercase letters, numbers, or underscores and not reserved.',
+      };
+    }
+
+    let email: string | null = null;
+    if (input.email !== undefined && input.email !== null && String(input.email).trim() !== '') {
+      const candidate = normalizeEmail(String(input.email));
+      if (!isValidEmail(candidate)) {
+        return { ok: false, status: 400, code: 'INVALID_EMAIL', reason: 'Email address format is invalid.' };
+      }
+      email = candidate;
+    }
+
+    const synced = this.store.upsertFederatedAccountAndAgent({
+      userId,
+      agentId,
+      username,
+      email,
+      displayName: input.displayName,
+      authProvider: input.authProvider,
+      authSubject: input.authSubject,
+      agentLabel: input.agentLabel,
+    });
+    if (!synced.ok) return synced;
+
+    const audience = input.audience?.trim() || 'hux-store';
+    const nowSec = Math.floor(Date.now() / 1000);
+    const expSec = nowSec + this.assertionTtlSec;
+    const signed = signIdentityAssertion({
+      payload: {
+        iss: this.issuer,
+        aud: audience,
+        usr: synced.user.userId,
+        agt: synced.agent.agentId,
+        username: synced.user.username,
+        scope: input.scope,
+        iat: nowSec,
+        exp: expSec,
+        jti: generatePrefixedId('req'),
+      },
+      secretKeyB64: this.signingKey.secretKeyB64,
+      kid: this.signingKey.kid,
+    });
+
+    return {
+      ok: true,
+      user: synced.user,
+      agent: synced.agent,
+      assertion: {
+        alg: signed.alg,
+        kid: signed.kid,
+        token: signed.token,
+        audience,
+        agentId: synced.agent.agentId,
         expiresAtSec: expSec,
         headers: {
           'X-Hux-Identity': signed.token,

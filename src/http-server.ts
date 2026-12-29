@@ -191,6 +191,48 @@ export function createAccountsHttpServer(
         return;
       }
 
+      // Trusted server-to-server federated sync + ML-DSA-87 assertion exchange
+      // (used by harnesses whose primary login is Supabase Auth or any future provider)
+      if (method === 'POST' && pathname === '/v1/internal/assertions/exchange') {
+        if (!internalToken) {
+          sendError(res, 503, 'INTERNAL_TOKEN_UNCONFIGURED', 'Set HUX_ACCOUNTS_INTERNAL_TOKEN to enable this route.');
+          return;
+        }
+        const provided = extractBearer(req);
+        if (!provided) {
+          sendError(res, 401, 'INTERNAL_AUTH_REQUIRED', 'Valid internal bearer token required.');
+          return;
+        }
+        if (!safeTokenEquals(provided, internalToken)) {
+          sendError(res, 403, 'INTERNAL_AUTH_FORBIDDEN', 'Invalid internal bearer token.');
+          return;
+        }
+        const body = await readJsonBody<{
+          userId: string;
+          agentId: string;
+          username: string;
+          email?: string | null;
+          displayName?: string | null;
+          authProvider?: string | null;
+          authSubject?: string | null;
+          agentLabel?: string | null;
+          audience?: string;
+          scope?: string[];
+        }>(req);
+        const exchanged = engine.exchangeFederatedAssertion(body);
+        if (!exchanged.ok) {
+          sendError(res, exchanged.status, exchanged.code, exchanged.reason);
+          return;
+        }
+        sendJson(res, 200, {
+          ok: true,
+          user: exchanged.user,
+          agent: exchanged.agent,
+          ...exchanged.assertion,
+        });
+        return;
+      }
+
       // Authenticated session routes
       const rawSession = extractBearer(req);
       if (!rawSession) {

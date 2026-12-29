@@ -9,6 +9,8 @@ export interface UserRecord {
   username: string;
   email: string | null;
   displayName: string;
+  authProvider: string | null;
+  authSubject: string | null;
   avatarUrl: string | null;
   avatarHash: string | null;
   preferences: Record<string, unknown>;
@@ -52,6 +54,8 @@ interface RawUserRow {
   username: string;
   email: string | null;
   display_name: string;
+  auth_provider: string | null;
+  auth_subject: string | null;
   password_hash: string | null;
   avatar_url: string | null;
   avatar_hash: string | null;
@@ -106,6 +110,8 @@ function toUserRecord(row: RawUserRow): UserRecord {
     username: row.username,
     email: row.email,
     displayName: row.display_name,
+    authProvider: row.auth_provider ?? null,
+    authSubject: row.auth_subject ?? null,
     avatarUrl: row.avatar_url,
     avatarHash: row.avatar_hash,
     preferences,
@@ -174,6 +180,8 @@ export class AccountsStore {
         username TEXT NOT NULL UNIQUE,
         email TEXT UNIQUE,
         display_name TEXT NOT NULL,
+        auth_provider TEXT,
+        auth_subject TEXT,
         password_hash TEXT,
         avatar_url TEXT,
         avatar_hash TEXT,
@@ -227,6 +235,19 @@ export class AccountsStore {
       CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
       CREATE INDEX IF NOT EXISTS idx_outbox_pending ON deletion_outbox(delivered_at);
     `);
+
+    // Safe additive migration for pre-existing SQLite DB files
+    const cols = this.db.prepare('PRAGMA table_info(users)').all() as unknown as Array<{ name: string }>;
+    const names = new Set(cols.map((c) => c.name));
+    if (!names.has('auth_provider')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN auth_provider TEXT;');
+    }
+    if (!names.has('auth_subject')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN auth_subject TEXT;');
+    }
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_users_provider_subject ON users(auth_provider, auth_subject);'
+    );
   }
 
   public isUsernameTaken(username: string): boolean {
@@ -395,6 +416,116 @@ export class AccountsStore {
       .prepare('SELECT * FROM agents WHERE user_id = ? AND revoked_at IS NULL ORDER BY created_at ASC LIMIT 1')
       .get(userId) as unknown as RawAgentRow | undefined;
     return row ? toAgentRecord(row) : null;
+  }
+
+  /**
+   * Idempotently syncs a federated account verified by an external primary login
+   * provider (e.g. Supabase Auth today, or any future OIDC/auth provider) so
+   * `hux-accounts` stores the canonical `usr_*`, `agt_*`, `username`, and `email`.
+   */
+  public upsertFederatedAccountAndAgent(params: {
+    userId: string;
+    agentId: string;
+    username: string;
+    email?: string | null;
+    displayName?: string | null;
+    authProvider?: string | null;
+    authSubject?: string | null;
+    agentLabel?: string | null;
+  }):
+    | { ok: true; user: UserRecord; agent: AgentRecord }
+    | { ok: false; status: number; code: string; reason: string } {
+    const nowIso = new Date().toISOString();
+    const emailNorm = params.email ? normalizeEmail(params.email) : null;
+    const displayName = (params.displayName?.trim() || params.username).slice(0, 64);
+    const authProvider = params.authProvider?.trim() || null;
+    const authSubject = params.authSubject?.trim() || null;
+    const agentLabel = (params.agentLabel?.trim() || 'Primary Harness').slice(0, 64);
+
+    const existingUser = this.getUserById(params.userId);
+    if (existingUser && existingUser.status === 'deleted') {
+      return { ok: false, status: 403, code: 'ACCOUNT_DELETED', reason: 'This account has been deleted.' };
+    }
+
+    // Prevent stealing another user's username or reserved username
+    const ownerOfUsername = this.db
+      .prepare('SELECT user_id FROM users WHERE username = ?')
+      .get(params.username) as unknown as { user_id: string } | undefined;
+    if (ownerOfUsername && ownerOfUsername.user_id !== params.userId) {
+      return { ok: false, status: 409, code: 'USERNAME_TAKEN', reason: 'This username is already assigned to another account.' };
+    }
+    const reserved = this.db
+      .prepare('SELECT 1 FROM reserved_usernames WHERE username = ?')
+      .get(params.username);
+    if (reserved && (!existingUser || existingUser.username !== params.username)) {
+      return { ok: false, status: 409, code: 'USERNAME_TAKEN', reason: 'This username is reserved.' };
+    }
+
+    if (emailNorm) {
+      const ownerOfEmail = this.db
+        .prepare('SELECT user_id FROM users WHERE email = ?')
+        .get(emailNorm) as unknown as { user_id: string } | undefined;
+      if (ownerOfEmail && ownerOfEmail.user_id !== params.userId) {
+        return { ok: false, status: 409, code: 'EMAIL_TAKEN', reason: 'This email is already linked to another account.' };
+      }
+    }
+
+    const existingAgent = this.getAgentById(params.agentId);
+    if (existingAgent && existingAgent.userId !== params.userId) {
+      return { ok: false, status: 409, code: 'AGENT_OWNERSHIP_MISMATCH', reason: 'Agent ID belongs to a different account.' };
+    }
+    if (existingAgent && existingAgent.revokedAt) {
+      return { ok: false, status: 403, code: 'AGENT_REVOKED', reason: 'This agent has been revoked.' };
+    }
+
+    this.db.exec('BEGIN');
+    try {
+      if (!existingUser) {
+        this.db
+          .prepare(
+            `INSERT INTO users (user_id, username, email, display_name, auth_provider, auth_subject, status, profile_version, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'active', 1, ?, ?)`
+          )
+          .run(params.userId, params.username, emailNorm, displayName, authProvider, authSubject, nowIso, nowIso);
+      } else {
+        const nextEmail = emailNorm ?? existingUser.email;
+        const nextProvider = authProvider ?? existingUser.authProvider;
+        const nextSubject = authSubject ?? existingUser.authSubject;
+        const changed =
+          existingUser.username !== params.username ||
+          existingUser.email !== nextEmail ||
+          existingUser.displayName !== displayName ||
+          existingUser.authProvider !== nextProvider ||
+          existingUser.authSubject !== nextSubject;
+        if (changed) {
+          this.db
+            .prepare(
+              `UPDATE users
+               SET username = ?, email = ?, display_name = ?, auth_provider = ?, auth_subject = ?,
+                   profile_version = profile_version + 1, updated_at = ?
+               WHERE user_id = ?`
+            )
+            .run(params.username, nextEmail, displayName, nextProvider, nextSubject, nowIso, params.userId);
+        }
+      }
+
+      if (!existingAgent) {
+        this.db
+          .prepare('INSERT INTO agents (agent_id, user_id, label, created_at) VALUES (?, ?, ?, ?)')
+          .run(params.agentId, params.userId, agentLabel, nowIso);
+      }
+
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    return {
+      ok: true,
+      user: this.getUserById(params.userId)!,
+      agent: this.getAgentById(params.agentId)!,
+    };
   }
 
   public createAgent(userId: string, label: string): AgentRecord {

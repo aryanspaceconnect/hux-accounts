@@ -334,3 +334,99 @@ test('DELETE /v1/me notifies hux-store internal webhook, queues outbox on failur
     store.close();
   }
 });
+
+test('POST /v1/internal/assertions/exchange syncs federated user/email/agent and mints ML-DSA-87 assertion', async () => {
+  const { server, store, kp } = startTestAccountsServer({ internalToken: 'acc_exchange_secret' });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const usr = 'usr_01j00000000000000000000010';
+    const agt = 'agt_01j00000000000000000000010';
+    const body = {
+      userId: usr,
+      agentId: agt,
+      username: 'aryan_supa',
+      email: 'Aryan@Hux.Dev',
+      displayName: 'Aryan',
+      authProvider: 'supabase',
+      authSubject: 'supa-uuid-1234',
+      audience: 'hux-store',
+    };
+
+    // Unauthenticated & bad token rejected
+    const noAuth = await fetch(`${base}/v1/internal/assertions/exchange`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    assert.equal(noAuth.status, 401);
+
+    const badAuth = await fetch(`${base}/v1/internal/assertions/exchange`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer wrong', 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    assert.equal(badAuth.status, 403);
+
+    // Valid exchange creates mirrored account + email + agent and mints ML-DSA-87 assertion
+    const okRes = await fetch(`${base}/v1/internal/assertions/exchange`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer acc_exchange_secret', 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    assert.equal(okRes.status, 200);
+    const exchanged = (await okRes.json()) as {
+      ok: boolean;
+      user: { userId: string; username: string; email: string; authProvider: string; authSubject: string };
+      agent: { agentId: string };
+      alg: string;
+      token: string;
+    };
+    assert.equal(exchanged.ok, true);
+    assert.equal(exchanged.user.userId, usr);
+    assert.equal(exchanged.user.username, 'aryan_supa');
+    assert.equal(exchanged.user.email, 'aryan@hux.dev');
+    assert.equal(exchanged.user.authProvider, 'supabase');
+    assert.equal(exchanged.user.authSubject, 'supa-uuid-1234');
+    assert.equal(exchanged.agent.agentId, agt);
+    assert.equal(exchanged.alg, 'ML-DSA-87');
+
+    // Verify minted token offline with raw ML-DSA-87 public key
+    const [pB64, sB64] = exchanged.token.split('.');
+    const valid = ml_dsa87.verify(
+      new Uint8Array(Buffer.from(sB64, 'base64url')),
+      new Uint8Array(Buffer.from(pB64, 'base64url')),
+      new Uint8Array(Buffer.from(kp.publicKeyB64, 'base64'))
+    );
+    assert.equal(valid, true);
+
+    // Second user cannot hijack aryan_supa's username or agentId
+    const hijackRes = await fetch(`${base}/v1/internal/assertions/exchange`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer acc_exchange_secret', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        userId: 'usr_01j00000000000000000000099',
+        agentId: 'agt_01j00000000000000000000099',
+        username: 'aryan_supa',
+      }),
+    });
+    assert.equal(hijackRes.status, 409);
+
+    const hijackAgt = await fetch(`${base}/v1/internal/assertions/exchange`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer acc_exchange_secret', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        userId: 'usr_01j00000000000000000000099',
+        agentId: agt,
+        username: 'other_person',
+      }),
+    });
+    assert.equal(hijackAgt.status, 409);
+  } finally {
+    server.close();
+    store.close();
+  }
+});
