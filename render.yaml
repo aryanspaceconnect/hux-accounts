@@ -1,0 +1,34 @@
+services:
+  - type: web
+    name: hux-accounts
+    runtime: node
+    plan: free
+    buildCommand: npm install --no-audit --no-fund && npm run typecheck
+    startCommand: npm start
+    healthCheckPath: /v1/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "22"
+      - key: HUX_ACCOUNTS_ISSUER
+        value: hux-accounts
+      - key: HUX_ACCOUNTS_ASSERTION_TTL_SEC
+        value: "120"
+      - key: HUX_STORE_URL
+        sync: false
+      - key: HUX_STORE_INTERNAL_TOKEN
+        sync: false
+      - key: HUX_IDENTITY_MLDSA87_KID
+        sync: false
+      - key: HUX_IDENTITY_MLDSA87_PRIVATE_KEY_B64
+        sync: false
+      - key: HUX_IDENTITY_MLDSA87_PUBLIC_KEY_B64
+        sync: false
+      - key: HUX_ACCOUNTS_INTERNAL_TOKEN
+        sync: false
+      - key: HUX_ACCOUNTS_DB_PATH
+        sync: false
+      - key: HUX_ACCOUNTS_CORS_ORIGINS
+        sync: false

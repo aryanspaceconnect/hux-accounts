@@ -1,0 +1,25 @@
+{
+  "name": "hux-accounts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone Hux Accounts identity server: user accounts, multi-agent registry, sessions, short-lived ML-DSA-87 assertions for hux-store, and account-deletion webhook outbox.",
+  "scripts": {
+    "start": "tsx src/main.ts",
+    "keygen": "tsx src/keygen.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts",
+    "build:check": "npm run typecheck && npm test"
+  },
+  "dependencies": {
+    "@noble/post-quantum": "^0.8.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "tsx": "^4.21.0",
+    "typescript": "~5.8.2"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}
