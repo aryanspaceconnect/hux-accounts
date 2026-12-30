@@ -364,7 +364,16 @@ export function createAccountsHttpServer(
       sendError(res, 404, 'ROUTE_NOT_FOUND', `Endpoint not found: ${method} ${pathname}`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      sendError(res, msg === 'Request body too large.' ? 413 : 500, 'INTERNAL_ERROR', msg);
+      if (msg === 'Request body too large.') {
+        sendError(res, 413, 'PAYLOAD_TOO_LARGE', msg);
+        return;
+      }
+      const safeLog = msg
+        .replace(/Headers\.set:\s*(["'])[\s\S]*?\1\s+is an invalid header value\.?/gi, 'Headers.set: "[REDACTED_HEADER_VALUE]" is an invalid header value.')
+        .replace(/Bearer\s+[^\s"'`<>]+/gi, 'Bearer [REDACTED]')
+        .replace(/hxs_[A-Za-z0-9_-]{12,}/g, '[REDACTED_SESSION_TOKEN]');
+      console.error('[hux-accounts] internal error:', safeLog);
+      sendError(res, 500, 'INTERNAL_ERROR', 'Accounts service encountered an internal error.');
     }
   });
 }
